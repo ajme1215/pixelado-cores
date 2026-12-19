@@ -1,0 +1,189 @@
+From: BananaOS MP Hardening <dev@bananaos.local>
+Subject: [PATCH] Hardening: fast-forward lockout, menu sync flush, and standalone wait overlay
+
+- Hard-ignore fast-forward (PAD_FF, PAD_FFHOLD, F+X, and emulator loop invariant) whenever
+  wifi.local != off or a local wireless session/game is active.
+- Wire LAN::SetHoldWaitUserData in Platform::MP_RecvReplies so hosts pause cleanly mid-frame.
+- Flush emu.service_net() on room_pause() exit (+ 30 ms host settle window) and raise
+  pause_game() timeout to 4 s.
+- Implement standalone bmenu_wait() overlay ("Waiting for <player>...") in menu.c.
+---
+--- a/bananads/src/frontend_kms.cpp
++++ b/bananads/src/frontend_kms.cpp
+@@ -2584,6 +2584,16 @@
+             }
+             paused = false;
+             l.unlock();
++            // Hardening: flush Cmd_Hold(0) / Cmd_HoldState(0) immediately before emulation resumes.
++            // If we are the host releasing our own menu pause, wait a brief 30 ms settle window while
++            // servicing the network so clients wake from their 10 ms room_pause loop before our next CMD.
++            emu.service_net();
++            if (ours && run.load() && !g_quit && emu.lan_status().mode == Emu::LanMode::Host) {
++                for (int i = 0; i < 3 && run.load() && !g_quit; i++) {
++                    usleep(10000);
++                    emu.service_net();
++                }
++            }
+             emu.net_resumed();
+             aim = 0;  // (kms.lowlat: aimed again from now, not from before the menu)
+         };
+@@ -2635,6 +2645,11 @@
+             if (const int fx = g_fx_req.exchange(-1, std::memory_order_acq_rel); fx >= 0)  // the menu's 3D effects
+                 GengisRenderer3D::SetEffects(fx & 1, fx & 2);
+ #endif
++            // Hardening: never allow fast-forward while local wireless multiplayer is configured or active.
++            if (g_ff.load(std::memory_order_relaxed) != 0 &&
++                (cfg.str("wifi.local", "auto") != "off" || emu.mp_active() || emu.lan_status().mode != Emu::LanMode::Off)) {
++                g_ff = 0;
++            }
+             if (const int f = g_ff.load(std::memory_order_relaxed); f != ff) {
+                 ff = f;
+                 pace.set_speed(ff ? ff : 1);  // (Max: 99 times as often, i.e. no wait at all in practice)
+@@ -2874,16 +2889,29 @@
+     const long long t_start = now_us();
+     bool menu_tested = false;
+     // the game paused at its next frame's end (the emulator's thread then only keeps the LAN link up); false: it didn't
+-    // stop within 2 s, or it has ended. Presenter's thread
++    // stop within 4 s, or it has ended. Presenter's thread
+     auto pause_game = [&]() -> bool {
+         std::unique_lock<std::mutex> l(pm);
+         pause_req = true;
+-        if (!pcv.wait_for(l, std::chrono::seconds(2), [&] { return paused || !run.load(); }) || !run.load()) {
++        if (!pcv.wait_for(l, std::chrono::seconds(4), [&] { return paused || !run.load(); }) || !run.load()) {
+             pause_req = false;
+             return false;
+         }
+         return true;
+     };
++    auto ff_locked = [&]() -> bool {
++        return cfg.str("wifi.local", "auto") != "off" || emu.mp_active() || emu.lan_status().mode != Emu::LanMode::Off;
++    };
++    auto ff_try_toggle = [&]() {
++        if (ff_locked()) {
++            g_ff = 0;
++            ff_held = false;
++            Log(LogLevel::Info, "[kms] fast-forward ignored: locked during multiplayer\n");
++            bmenu_popup("Not during multiplayer", "Fast-forward is locked", 1800);
++            return;
++        }
++        ff_toggle();
++    };
+     // start >= 0: our menu (its page); -1: another player's menu holds the room (the wait screen, from which ours opens)
+     auto open_menu = [&](int start) {
+         if (start >= 0) emu.room_hold_set(true);   // (the room told as the emulator's thread pauses)
+@@ -2993,8 +3021,16 @@
+             case PAD_SWAP: if (down) swap_toggle(dp, mh.rom); break;
+             case PAD_SAVE: if (down) in_save = 1; break;
+             case PAD_LOAD: if (down) in_load = 1; break;
+-            case PAD_FF: if (down) ff_toggle(); break;
++            case PAD_FF: if (down) ff_try_toggle(); break;
+             case PAD_FFHOLD:  // held: fast-forward while it's down, at the F + X toggle's speed
++                if (ff_locked()) {
++                    if (down) {
++                        g_ff = 0;
++                        ff_held = false;
++                        bmenu_popup("Not during multiplayer", "Fast-forward is locked", 1800);
++                    }
++                    break;
++                }
+                 if (down && !g_ff.load()) { g_ff = g_opts.ff_speed; ff_held = true; }
+                 else if (!down && ff_held) { g_ff = 0; ff_held = false; }
+                 break;
+@@ -3173,7 +3209,7 @@
+                         else if (p == P_SELECT) swap_toggle(dp, mh.rom);
+                         else if (p == P_R) in_save = 1;
+                         else if (p == P_L) in_load = 1;
+-                        else if (p == P_X) ff_toggle();
++                        else if (p == P_X) ff_try_toggle();
+                         else if (p == P_L2) dp.shot = true;
+                         continue;
+                     }
+--- a/bananads/src/menu.c
++++ b/bananads/src/menu.c
+@@ -1872,7 +1872,61 @@
+ }
+ 
+ void bmenu_init(const bmenu_host *h) { H = *h; }
+-int bmenu_wait(void) { return -1; }   /* (the room's pause has no screen of its own in this menu) */
++static void draw_wait_bottom(const char *names) {
++    canvas *c = &CV[1];
++    int bw = S(3) < 2 ? 2 : S(3);
++    dots(c, 0, 0, c->w, c->h, C_BG, C_DOT);
++    draw_header(c, "Multiplayer paused", gtitle, 0);
++    int w = S(500), h = S(186), x0 = (c->w - w) / 2, y0 = S(132);
++    box(c, x0, y0, x0 + w, y0 + h, S(14), bw, C_CYAN, C_DARK);
++    char who[160] = "", title[192];
++    if (names && *names) {
++        size_t j = 0;
++        for (size_t i = 0; names[i] && j + 2 < sizeof who; i++) {
++            if (names[i] == '\n') { who[j++] = ','; who[j++] = ' '; }
++            else who[j++] = names[i];
++        }
++        who[j] = 0;
++    }
++    if (who[0]) snprintf(title, sizeof title, "Waiting for %s...", who);
++    else snprintf(title, sizeof title, "Waiting for other player...");
++    text(c, &F_MED, title, c->w / 2.0f, y0 + S(36), S(23), C_LIGHT, w - S(40), 1);
++    text(c, &F_REG, "Another player opened the in-game menu.", c->w / 2.0f, y0 + S(88), S(17), C_BODY, w - S(40), 1);
++    text(c, &F_REG, "The game will resume when they close it.", c->w / 2.0f, y0 + S(116), S(17), C_GREY, w - S(40), 1);
++    int fy = c->h - S(56);
++    pill(c, c->w - S(20), fy, 1, "START", "Open my menu", C_CYAN, C_CYAN, C_DARK);
++}
++int bmenu_wait(void) {
++    if (!H.room_hold || !setup()) return -1;
++    if (game_stale()) game_info();
++    canvas *c = &CV[1];
++    char names[160] = "", prev[160] = "";
++    if (H.room_hold(H.ctx, names, (int)sizeof names) <= 0) return 0;
++    grab_background();
++    draw_top();
++    show(0);
++    draw_wait_bottom(names);
++    show(1);
++    snprintf(prev, sizeof prev, "%s", names);
++    { bmenu_ev e; while (H.poll(H.ctx, &e)) {} }
++    for (;;) {
++        bmenu_ev e;
++        while (H.poll(H.ctx, &e)) {
++            if (e.kind == BM_EV_KEY && e.down && (e.key == BM_MENU || e.key == BM_START))
++                return 1;
++            if (e.kind == BM_EV_TOUCH && e.y >= CV[1].h - S(76) && e.x >= CV[1].w / 2)
++                return 1;
++        }
++        names[0] = 0;
++        if (H.room_hold(H.ctx, names, (int)sizeof names) <= 0) return 0;
++        if (strcmp(names, prev) != 0) {
++            snprintf(prev, sizeof prev, "%s", names);
++            draw_wait_bottom(names);
++            show(1);
++        }
++        usleep(15000);
++    }
++}
+ void bmenu_session_start(void) { session_t0 = now_ms(); }
+ 
+ int bmenu_run(int start) {
+--- a/bananads/src/platform.cpp
++++ b/bananads/src/platform.cpp
+@@ -22,6 +22,7 @@
+ 
+ #ifdef BANANADS_LAN
+ #include "MPInterface.h"
++#include "LAN.h"
+ #endif
+ 
+ namespace bananads {
+@@ -227,7 +228,12 @@
+ int MP_SendReply(u8* d, int l, u64 ts, u16 aid, void* u) { return mp_hidden(u) ? l : MPInterface::Get().SendReply(0, d, l, ts, aid); }
+ int MP_SendAck(u8* d, int l, u64 ts, void* u) { return mp_hidden(u) ? l : MPInterface::Get().SendAck(0, d, l, ts); }
+ int MP_RecvHostPacket(u8* d, u64* ts, void* u) { return mp_hidden(u) ? 0 : MPInterface::Get().RecvHostPacket(0, d, ts); }
+-u16 MP_RecvReplies(u8* d, u64 ts, u16 m, void* u) { return mp_hidden(u) ? 0 : MPInterface::Get().RecvReplies(0, d, ts, m); }
++u16 MP_RecvReplies(u8* d, u64 ts, u16 m, void* u) {
++    if (mp_hidden(u)) return 0;
++    if (u && MPInterface::GetType() == MPInterface_LAN)
++        static_cast<LAN&>(MPInterface::Get()).SetHoldWaitUserData(u);
++    return MPInterface::Get().RecvReplies(0, d, ts, m);
++}
+ bool MP_HoldWait(void* u) { return u && Emu::from(u)->mp_hold_wait(); }
+ #else
+ void MP_Begin(void*) {}

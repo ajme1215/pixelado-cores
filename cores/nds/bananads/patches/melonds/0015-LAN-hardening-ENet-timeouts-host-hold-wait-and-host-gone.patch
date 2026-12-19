@@ -1,0 +1,124 @@
+From: BananaOS MP Hardening <dev@bananaos.local>
+Subject: [PATCH] LAN: hardening ENet timeouts, host mid-frame hold wait, and configurable host-gone
+
+- Configure ENet peer timeout (limit=32, default 15 s min / 30 s max, 500 ms ping interval,
+  tunable via BANANADS_LAN_ENET_TIMEOUT_MIN_MS / _MAX_MS) on every connected peer.
+- Pause cleanly inside LAN::RecvReplies() via Platform::MP_HoldWait when another player holds
+  the room (HoldMask), resetting waitstart and resending the CMD upon resume with zero clientfail.
+- Raise client host-gone silence cutoff from 3000 ms to 8000 ms default (tunable via
+  BANANADS_LAN_HOST_GONE_MS).
+---
+--- a/src/net/LAN.h
++++ b/src/net/LAN.h
+@@ -143,6 +143,8 @@
+     u16 GetHoldMask() const noexcept { return Active ? HoldMask : 0; }
+     int GetMyID() const noexcept { return MyPlayer.ID; }
+     void HoldResumed();                                      // the game runs again: MP misses from before forgotten
++    // Hardening: userdata for Platform::MP_HoldWait when a host pauses mid-frame inside RecvReplies
++    void SetHoldWaitUserData(void* userdata) noexcept { HoldWaitUserData = userdata; }
+ 
+ private:
+     bool Inited;
+@@ -242,6 +244,7 @@
+ 
+     u16 HoldMask = 0;     // Pixelado: who holds the room (the host's word; a host's own)
+     bool MyHold = false;  // our menu is open
++    void* HoldWaitUserData = nullptr;
+     void HostSendHold(ENetPeer* only);   // HoldMask to one player, or (nullptr) to all
+ 
+     void ProcessDiscovery();
+--- a/src/net/LAN.cpp
++++ b/src/net/LAN.cpp
+@@ -223,17 +223,28 @@
+ // last one plus twice its variance, which a Wi-Fi link does every few seconds. Each dropped MP packet costs a full
+ // MP receive timeout on the side that waits for it. MP packets are never resent, so nothing gains from the throttle:
+ // it's kept at its top (deceleration 0) on every peer, unless BANANADS_LAN_ENET_THROTTLE=1 (ENet's default).
++// Also configures jitter-tolerant ENet peer timeouts (default 15 s min / 30 s max, 500 ms ping interval) so brief
++// Wi-Fi hiccups or menu-pause transitions never trigger ENet's 5 s default minimum disconnect.
+ static void PeerNoThrottle(ENetPeer* peer)
+ {
+     static int keep = -1;
++    static int tmin = -1, tmax = -1;
+     if (keep < 0)
+     {
+         const char* e = getenv("BANANADS_LAN_ENET_THROTTLE");
+         keep = (e && e[0] == '1') ? 1 : 0;
+         Platform::Log(Platform::LogLevel::Info, "LAN: ENet packet throttle %s\n",
+             keep ? "as ENet has it (BANANADS_LAN_ENET_THROTTLE=1)" : "off: MP packets are never dropped by it");
+-    }
+-    if (keep || !peer) return;
++        tmin = mprec::EnvInt("BANANADS_LAN_ENET_TIMEOUT_MIN_MS", 15000, 2000, 60000);
++        tmax = mprec::EnvInt("BANANADS_LAN_ENET_TIMEOUT_MAX_MS", 30000, 5000, 120000);
++        if (tmax < tmin) tmax = tmin;
++        Platform::Log(Platform::LogLevel::Info, "LAN: ENet peer timeout limit=32 min=%d ms max=%d ms (ping 500 ms)\n",
++            tmin, tmax);
++    }
++    if (!peer) return;
++    enet_peer_timeout(peer, 32, (enet_uint32)tmin, (enet_uint32)tmax);
++    enet_peer_ping_interval(peer, 500);
++    if (keep) return;
+     enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL, ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
+     peer->packetThrottle = ENET_PEER_PACKET_THROTTLE_SCALE;
+ }
+@@ -2029,7 +2040,7 @@
+     s64 stalemax = 0;
+     static int ntolog = 0;
+     std::vector<ENetPacket*> deferred; // non-MP frames met while waiting
+-    const u64 waitstart = Platform::GetUSCount();
++    u64 waitstart = Platform::GetUSCount();
+ 
+     // only the LAN players that take part in local MP with us are waited for (MPActiveBitmask, see LAN.h)
+     auto waitmask = [&]() -> u16
+@@ -2116,6 +2127,16 @@
+         ProcessLAN(2);
+         if (RXQueue.empty())
+         {
++            const u16 other_hold = (u16)(HoldMask & ~(1u << MyPlayer.ID));
++            if (other_hold && HoldWaitUserData && Platform::MP_HoldWait(HoldWaitUserData))
++            {
++                // Hardening: another player opened its menu while we waited for replies. Pause cleanly here
++                // without burning grace, incrementing MPMissCount, or returning clientfail to the DS game.
++                waitstart = Platform::GetUSCount();
++                nextresend = waitstart + (u64)mprec::ResendMS() * 1000;
++                ResendCmd();
++                continue;
++            }
+             if (!patient)
+                 // no more replies available
+                 return finish(true);
+--- a/src/Wifi.cpp
++++ b/src/Wifi.cpp
+@@ -91,6 +91,24 @@
+     return (*(u32*)&a[0] == 0xFFFFFFFF) && (*(u16*)&a[4] == 0xFFFF);
+ }
+ 
++// Hardening: client host-gone silence cutoff (BANANADS_LAN_HOST_GONE_MS, default 8000 ms, range 1000-60000).
++static u64 HostGoneMS()
++{
++    static int v = -1;
++    if (v < 0)
++    {
++        v = 8000;
++        const char* e = getenv("BANANADS_LAN_HOST_GONE_MS");
++        if (e && *e)
++        {
++            char* end = nullptr;
++            long n = strtol(e, &end, 10);
++            if (end && *end == 0 && n >= 1000 && n <= 60000) v = (int)n;
++        }
++    }
++    return (u64)v;
++}
++
+ // Pixelado: while the host waits out a radio gap and sends its CMD again (LAN.cpp, mprec: up to
+ // BANANADS_LAN_GRACE_MS), a client doesn't run on without it: the step past a quiet host waits for the grace
+ // plus 100 ms. With the grace off (0), the step comes after kHostQuietTries timeouts, as before.
+@@ -2409,7 +2427,7 @@
+                 // as a DS would; after kHostGoneMS of silence it is no longer a MP client.
+                 const u64 now = Platform::GetMSCount();
+                 if (!HostQuietCount++) HostQuietSince = now;
+-                if (now - HostQuietSince >= kHostGoneMS)
++                if (now - HostQuietSince >= HostGoneMS())
+                 {
+                     Log(LogLevel::Info, "[CLIENT] the host has sent nothing for %llu ms: no longer a MP client\n",
+                         (unsigned long long)(now - HostQuietSince));
